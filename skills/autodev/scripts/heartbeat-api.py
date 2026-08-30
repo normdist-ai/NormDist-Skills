@@ -1,28 +1,37 @@
 #!/usr/bin/env python3
-"""AutoDev 心跳接口脚本。
+"""AutoDev 心跳接口脚本（唯一，张老师 2026-08-30 定调）。
 
-心跳任务只需调用此脚本。autodev 自己决定做什么：
+心跳接口职责边界（严格限定，不承载任何工作流）：
+  1. 检测 pipeline 是否在运行 → 不在则启动 pipeline（后台、不阻塞）
+  2. 读 status.json → 输出心跳卡片 JSON（显示数据）
 
-  1. 有活跃项目且未完成 → 推进开发（PDCA auto-advance）
-  2. 活跃项目已完成开发 → 寻找改进机会并实施
-  3. 连续 3 次找不到改进机会 → 报告用户
+不做的事（全部归 pipeline / monitor / execute）：
+  - 不派发任务、不推进状态机、不解红锁、不做优化回流
+  - 不读项目细节（任务卡、INDEX、需求）——显示数据全部来自 status.json
 
-不做 LLM 判断，纯脚本逻辑。改进机会由 skill-master audit 驱动。
+数据流（数据源唯一原则）：
+  pipeline 干活 → 写 status.json → 本脚本读并展示
+  项目名：读 config.json 的 active_project（经 config.py 唯一入口）
 """
 import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-HERMES_HOME = Path("/home/tony/.hermes")
+sys.path.insert(0, str(Path(__file__).parent))
+
+HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
 AUTODEV_DIR = HERMES_HOME / ".autodev"
-SKILL_DIR = HERMES_HOME / "skills/normdist/autodev"
-SCRIPTS = SKILL_DIR / "scripts"
-STATE_DIR = HERMES_HOME / ".autodev/state"
-IDLE_FLAG = STATE_DIR / "idle_counter.json"
+SCRIPTS = Path(__file__).parent
+PIPELINE = SCRIPTS / "pipeline.py"
+STATUS_FILE = AUTODEV_DIR / "status.json"
 
 LOG_TAG = "[autodev-heartbeat]"
+
+# pipeline 进程判定窗口：超过此时长无心跳更新视为死进程
+PIPELINE_STALE_SEC = 600
 
 
 def log(msg: str) -> None:
@@ -33,462 +42,122 @@ def run(cmd: list, timeout: int = 60) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
-def get_active_project() -> str | None:
-    cfg = json.loads((AUTODEV_DIR / "config.json").read_text(encoding="utf-8"))
-    return cfg.get("active_project")
+# ── 1. pipeline 检测与启动 ─────────────────────────────────────
 
+def pipeline_running() -> bool:
+    """检测 pipeline 进程是否存活。
 
-def get_project_stage(proj: str) -> str:
-    r = run(["python3", str(SCRIPTS / "loop_engine.py"), "status", proj])
-    if r.returncode != 0:
-        return "unknown"
-    try:
-        return json.loads(r.stdout).get("stage", "unknown")
-    except (json.JSONDecodeError, ValueError):
-        return "unknown"
-
-
-def _get_active_task(proj: str) -> dict | None:
-    """从 tasks/INDEX.md 读取当前 in_progress 的任务。
-
-    2026-08-27 修复：OPT 任务（optimizations/INDEX.md）此前完全不在扫描
-    范围，导致 OPT in_progress 时心跳卡片显示"等待派发"，与实际状态矛盾。
-    现合并两个清单，OPT 6 列结构无 worker 列，worker 显示 '-'。
+    判定依据（按优先级）：
+      a) status.json 的 pipeline_heartbeat 时间戳（< PIPELINE_STALE_SEC 秒）
+      b) pgrep 实际进程（status.json 未生成时的兜底）
     """
-    sources = [
-        (AUTODEV_DIR / "projects" / proj / "tasks" / "INDEX.md", False),
-        (AUTODEV_DIR / "projects" / proj / "optimizations" / "INDEX.md", True),
-    ]
-    for tasks_idx, is_opt in sources:
-        if not tasks_idx.exists():
-            continue
-        for line in tasks_idx.read_text(encoding="utf-8").splitlines():
-            if line.startswith("|") and "---" not in line:
-                cols = [c.strip() for c in line.split("|")][1:-1]
-                # OPT 6 列: | OPT ID | 标题 | 类别 | 状态 | 优先级 | 创建 |
-                # tasks 7 列: | ID | 标题 | 状态 | 复杂度 | Worker | 阶段 | 尝试 |
-                if is_opt:
-                    if len(cols) >= 4 and cols[0].startswith("OPT-") and cols[3] == "in_progress":
-                        task_id = cols[0]
-                        task_file = tasks_idx.parent / "cards" / f"{task_id}.md"
-                        progress = "?"
-                        if task_file.exists():
-                            content = task_file.read_text(encoding="utf-8")
-                            done = content.count("- [x]")
-                            total = content.count("- [x]") + content.count("- [ ]")
-                            if total > 0:
-                                progress = round(done / total * 100)
-                        return {"id": task_id, "title": cols[1], "worker": "-", "progress": str(progress)}
-                else:
-                    if len(cols) >= 6 and cols[2] == "in_progress":
-                        # 从任务文件读完成进度
-                        task_id = cols[0]
-                        task_file = tasks_idx.parent / f"{task_id}.md"
-                        progress = "?"
-                        if task_file.exists():
-                            content = task_file.read_text(encoding="utf-8")
-                            # 找 checklist 完成比例
-                            done = content.count("- [x]")
-                            total = content.count("- [x]") + content.count("- [ ]")
-                            if total > 0:
-                                progress = round(done / total * 100)
-                        return {"id": task_id, "title": cols[1], "worker": cols[4] or "-", "progress": str(progress)}
-    return None
-
-
-def _get_task_health(proj: str) -> dict:
-    """调用 monitor.py card 获取任务卡片健康信息（含派发时长）。"""
-    SCRIPTS_DIR = AUTODEV_DIR.parent / "skills" / "normdist" / "autodev" / "scripts"
-    if not SCRIPTS_DIR.exists():
-        return {"healthy": True, "tasks": []}
+    # a) status.json 心跳时间戳
     try:
-        r = subprocess.run(
-            ["python3", str(SCRIPTS_DIR / "monitor.py"), "card", "--project", proj],
-            capture_output=True, text=True, timeout=10,
-        )
-        # 注意：monitor card 体检不健康时 rc=1 但 stdout 仍是合法 JSON。
-        # 只认 rc=0 会把安灯信号丢掉（2026-08-26 修复），故按 stdout 解析。
-        if r.stdout.strip():
-            try:
-                return json.loads(r.stdout)
-            except json.JSONDecodeError:
-                pass
-    except (json.JSONDecodeError, subprocess.TimeoutExpired):
+        st = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+        hb = st.get("pipeline_heartbeat")
+        if hb:
+            age = time.time() - float(hb)
+            if age < PIPELINE_STALE_SEC:
+                return True
+    except (OSError, ValueError, KeyError, TypeError):
         pass
-    return {"healthy": True, "tasks": []}
 
-
-def count_tasks(proj: str) -> tuple[int, int]:
-    """返回 (pending, total)。合并 tasks/（T-/RQA-）+ optimizations/（OPT-）清单"""
-    pending = total = 0
-    for idx in [
-        AUTODEV_DIR / "projects" / proj / "tasks" / "INDEX.md",
-        AUTODEV_DIR / "projects" / proj / "optimizations" / "INDEX.md",
-    ]:
-        if not idx.exists():
-            continue
-        is_opt = "optimizations" in str(idx)
-        for line in idx.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if not stripped.startswith(("| T-", "| RQA-", "| OPT-")):
-                continue  # 跳过表头、分隔线、非任务行
-            cols = [c.strip() for c in stripped.split("|")]
-            status_idx = 4 if is_opt else 3
-            if len(cols) > status_idx and cols[1]:
-                total += 1
-                if cols[status_idx] in ("pending", "claimed", "in_progress"):
-                    pending += 1
-    return pending, total
-
-
-def advance_project(proj: str, repo: str) -> None:
-    """推进活跃项目开发"""
-    pending, total = count_tasks(proj)
-    stage = get_project_stage(proj)
-    log(f"项目 {proj} 阶段={stage} pending={pending}/{total}")
-
-    if stage == "idle" and pending == 0:
-        log("项目空闲且无 pending，进入改进模式")
-        return
-
-    # 执行 auto-advance（内部会触发派发/推进）
-    r = run(["python3", str(SCRIPTS / "loop_engine.py"), "auto-advance", proj])
-    log(f"auto-advance: {r.stdout.strip()}")
-
-
-def get_project_path(proj: str) -> str:
-    cfg = json.loads((AUTODEV_DIR / "config.json").read_text(encoding="utf-8"))
-    for p in cfg.get("projects", []):
-        if isinstance(p, dict) and p.get("name") == proj:
-            return p.get("path", "")
-    return ""
-
-
-def try_optimize(proj: str) -> tuple[bool, str]:
-    """尝试自我改进（张老师 2026-08-26 指定顺序）：
-    (1) 日志分析：运行日志挖掘 bug/perf/ops 候选 → OPT 任务卡（最重要输入源）
-    (2) 静态扫描：optimize_check 扫 perf/ux/config 候选 → OPT 任务卡
-    (3) skill-master audit → iterate → push（ADP 技能自优化回流）
-    返回 (有真实变更, 结果描述)
-    """
-    log(f"尝试改进项目 {proj}")
-
-    parts: list[str] = []
-    changed_any = False
-
-    # ── (1) 日志分析（功能不变前提下的 bug/性能/运维优化） ──
-    changed_log, log_result = _try_log_optimize(proj)
-    if changed_log:
-        changed_any = True
-        parts.append(log_result)
-
-    # ── (2) 静态扫描（功能不变 perf/ux） ──
-    changed_scan, scan_result = _try_project_optimize(proj)
-    if changed_scan:
-        changed_any = True
-        parts.append(scan_result)
-
-    # ── (3) ADP 技能自优化回流 ──
-    skill_changed = _try_skill_master_optimize()
-    if skill_changed:
-        changed_any = True
-        parts.append("技能自优化完成")
-
-    result = "; ".join(parts) if parts else "无变更"
-    return changed_any, result
-
-
-def _try_log_optimize(proj: str) -> tuple[bool, str]:
-    """运行日志分析 → OPT 任务卡（张老师意见 #3d-ii：日志暴露逻辑+性能问题）。"""
-    log_script = SCRIPTS / "log_analysis.py"
-    if not log_script.exists():
-        log("log_analysis.py 不存在，跳过日志分析")
-        return False, ""
-    r = run(["python3", str(log_script), "create", "--project", proj, "--n", "3"])
-    if r.returncode != 0:
-        log(f"日志分析失败: {r.stderr.strip()[:200]}")
-        return False, ""
-    try:
-        result = json.loads(r.stdout)
-        created = result.get("created", 0)
-        if created > 0:
-            log(f"日志分析: 创建 {created} 个 OPT 任务（源: {result.get('source')}）")
-            return True, f"日志分析创建 {created} 个任务"
-        log(f"日志分析: 无候选（源: {result.get('source')}）")
-    except (json.JSONDecodeError, ValueError):
-        log(f"日志分析: JSON 解析失败: {r.stdout[:200]}")
-    return False, ""
-
-
-def _try_skill_master_optimize() -> bool:
-    """skill-master audit → iterate → push。返回是否有真实变更。"""
-    skill_master = HERMES_HOME / "skills/normdist/skill-master"
-    if not skill_master.exists():
-        log("skill-master 不存在，跳过 skill-master 改进")
-        return False
-
-    r = run(["python3", str(skill_master / "scripts/auto_check.py")])
-    if r.returncode != 0:
-        log(f"auto_check 失败: {r.stderr.strip()}")
-        return False
-
-    r = run(["python3", str(skill_master / "scripts/audit.py"), str(SKILL_DIR)],
-            timeout=120)
-    log(f"audit: {r.stdout.strip()[:200]}")
-
-    r = run(["python3", str(skill_master / "scripts/iterate.py"), str(SKILL_DIR)],
-            timeout=120)
-    if r.returncode != 0:
-        log(f"iterate 失败: {r.stderr.strip()[:200]}")
-        return False
-
-    log(f"iterate: {r.stdout.strip()[:200]}")
-
-    r = run(["python3", str(skill_master / "scripts/gitea_sync.py"),
-             "push", "autodev"], timeout=120)
-    log(f"push: {r.stdout.strip()[-200:]}")
-    push_out = r.stdout.strip()
-
-    if "无变更" in push_out or ("✅" in push_out and "commit" not in push_out.lower()):
-        return False
+    # b) pgrep 兜底（status.json 尚未生成时）
+    r = run(["pgrep", "-f", "pipeline.py"], timeout=10)
     return r.returncode == 0
 
 
-def _try_project_optimize(proj: str) -> tuple[bool, str]:
-    """扫描项目代码，在功能不变前提下创建 OPT 任务卡。"""
-    opt_script = SCRIPTS / "optimize_check.py"
-    if not opt_script.exists():
-        log("optimize_check.py 不存在，跳过项目优化扫描")
-        return False, ""
-    r = run(["python3", str(opt_script), "create", "--project", proj, "--n", "3"])
-    if r.returncode != 0:
-        log(f"项目优化扫描失败: {r.stderr.strip()[:200]}")
-        return False, ""
+def start_pipeline() -> bool:
+    """启动 pipeline（后台、不阻塞心跳）。
+
+    注意：不传 --project。pipeline 自己读 config.json 的 active_project
+    （张老师 2026-08-30：心跳接口不读项目参数，唯一作用是拉起 pipeline）。
+    """
+    log_file = AUTODEV_DIR / "logs" / "pipeline-launch.log"
+    log_dir = log_file.parent
+    log_dir.mkdir(parents=True, exist_ok=True)
     try:
-        result = json.loads(r.stdout)
-        created = result.get("created", 0)
-        if created > 0:
-            log(f"项目优化扫描: 创建 {created} 个 OPT 任务")
-            return True, f"创建 {created} 个 OPT 任务"
-        log("项目优化扫描: 无候选")
-    except (json.JSONDecodeError, ValueError):
-        log(f"项目优化扫描: JSON 解析失败: {r.stdout[:200]}")
-    return False, ""
-
-
-def get_idle_count() -> int:
-    if IDLE_FLAG.exists():
-        try:
-            return json.loads(IDLE_FLAG.read_text(encoding="utf-8")).get("count", 0)
-        except (json.JSONDecodeError, ValueError):
-            return 0
-    return 0
-
-
-def set_idle_count(n: int) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    IDLE_FLAG.write_text(json.dumps({"count": n}), encoding="utf-8")
-
-
-# ── 飞书简报卡片发送 ──────────────────────────────────
-def _load_env(path: Path) -> tuple[str, str]:
-    """从 .env 读 FEISHU_APP_ID 和 FEISHU_APP_SECRET"""
-    creds = {}
-    if not path.exists():
-        raise RuntimeError(f".env 不存在: {path}")
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line.startswith("#") or "=" not in line:
-            continue
-        k, _, v = line.partition("=")
-        k = k.strip()
-        v = v.strip().strip('"').strip("'")
-        if k in ("FEISHU_APP_ID", "FEISHU_APP_SECRET"):
-            creds[k] = v
-    if "FEISHU_APP_ID" not in creds or "FEISHU_APP_SECRET" not in creds:
-        raise RuntimeError(".env 缺少 FEISHU 凭证")
-    return creds["FEISHU_APP_ID"], creds["FEISHU_APP_SECRET"]
-
-
-def send_brief(title: str, items: list[str]) -> None:
-    """发送飞书 Interactive Card 简报"""
-    from pathlib import Path
-    from urllib.request import Request, urlopen
-
-    import urllib.request
-
-    env_path = HERMES_HOME / ".env"
-    try:
-        app_id, app_secret = _load_env(env_path)
-    except RuntimeError:
-        log("飞书凭证缺失，跳过简报卡片发送")
-        return
-
-    try:
-        # 读 chat_id（优先环境变量，再 config.yaml）
-        chat_id = os.environ.get("FEISHU_HEARTBEAT_CHAT_ID", "")
-        if not chat_id:
-            import re
-
-            cfg_path = HERMES_HOME / ".agent-heartbeat" / "config.yaml"
-            if cfg_path.exists():
-                m = re.search(
-                    r'^feishu_chat_id:\s*["\']?([^"\'\n#]+)',
-                    cfg_path.read_text(encoding="utf-8"),
-                    re.MULTILINE,
-                )
-                if m:
-                    chat_id = m.group(1).strip()
-        if not chat_id:
-            log("feishu_chat_id 为空，跳过简报")
-            return
-
-        # 获取 token
-        token_url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
-        data = json.dumps({"app_id": app_id, "app_secret": app_secret}).encode()
-        req = Request(token_url, data=data, headers={"Content-Type": "application/json"})
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=10) as resp:
-            result = json.loads(resp.read())
-        if result.get("code") != 0:
-            log(f"获取 token 失败: {result}")
-            return
-        token = result["tenant_access_token"]
-
-        # 构建卡片
-        if items:
-            md_lines = [f"- {item}" for item in items]
-            content_md = f"**{title}**\n\n" + "\n".join(md_lines)
-        else:
-            content_md = f"**{title}**"
-        card = {
-            "schema": "2.0",
-            "config": {"wide_screen_mode": True},
-            "body": {"elements": [{"tag": "markdown", "content": content_md}]},
-        }
-        payload = {
-            "receive_id": chat_id,
-            "msg_type": "interactive",
-            "content": json.dumps(card, ensure_ascii=False),
-        }
-        send_url = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id"
-        body = json.dumps(payload, ensure_ascii=False).encode()
-        req = Request(
-            send_url,
-            data=body,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-        )
-        with opener.open(req, timeout=15) as resp:
-            result = json.loads(resp.read())
-        if result.get("code") != 0:
-            log(f"发送简报失败: {result}")
-        else:
-            log(f"简报已发送: {result['data']['message_id']}")
-
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} heartbeat 拉起 =====\n")
+            subprocess.Popen(
+                [sys.executable, str(PIPELINE)],
+                stdout=f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,  # 独立进程组，心跳退出不影响 pipeline
+                env={**os.environ, "HERMES_HOME": str(HERMES_HOME)},
+            )
+        return True
     except Exception as e:
-        log(f"简报发送异常: {e}")
+        log(f"❌ pipeline 启动失败: {e}")
+        return False
+
+
+# ── 2. 状态展示（读 status.json） ──────────────────────────────
+
+def read_status() -> dict:
+    """读 pipeline 写的 status.json。缺失/损坏返回空 dict（卡片显示未知）。"""
+    try:
+        return json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def build_rows(st: dict) -> list[dict]:
+    """status.json → 心跳卡片 rows。"""
+    if not st:
+        return [
+            {"label": "产线", "value": "未启动", "alert": True},
+            {"label": "说明", "value": "pipeline 未曾运行（无 status.json）", "alert": False},
+        ]
+    rows = []
+    proj = st.get("project", "-")
+    stage = st.get("stage", "-")
+    total = st.get("total", 0)
+    done = st.get("done", 0)
+    failed = st.get("failed", 0)
+    task = st.get("task") or {}
+    stage_alert = stage in ("checking", "acting") and failed > 0
+
+    rows.append({"label": "项目", "value": proj, "alert": False})
+    rows.append({"label": "阶段", "value": stage, "alert": stage_alert})
+    rows.append({"label": "进度", "value": f"完成 {done}/{total}"
+                 + (f"，失败 {failed}" if failed else ""), "alert": failed > 0})
+    if task.get("id"):
+        stuck = bool(task.get("stuck"))
+        rows.append({"label": "任务编号", "value": task["id"], "alert": stuck})
+        rows.append({"label": "任务名称", "value": task.get("title", "-"), "alert": stuck})
+        rows.append({"label": "Worker", "value": task.get("worker", "-"), "alert": stuck})
+        rows.append({"label": "完成", "value": f"{task.get('progress', '?')}%", "alert": stuck})
+    rows.append({"label": "更新", "value": st.get("updated_at", "-"), "alert": False})
+    return rows
 
 
 def main() -> int:
-    from datetime import datetime
-
-    log(f"{'='*40}")
     log("AutoDev 心跳触发")
 
-    proj = get_active_project()
-    if not proj:
-        log("无活跃项目，退出")
-        return 0
-
-    stage = get_project_stage(proj)
-    pending, total = count_tasks(proj)
-    repo = get_project_path(proj)
-
-    # 简报上下文
-    brief_items = [
-        f"项目: {proj}",
-        f"阶段: {stage}",
-        f"任务: 已完成 {total - pending}/{total}"
-        + (f"，待完成 {pending}" if pending > 0 else "，全部完成"),
-    ]
-    brief_result = "正常"
-    brief_need_action = False
-
-    # 状态 1：有活跃项目 + 有任务 → 推进开发
-    if stage != "idle" or pending > 0:
-        advance_project(proj, repo)
-        set_idle_count(0)
-        brief_items.append("动作: 推进开发")
-        log("开发推进完成")
-    else:
-        # 状态 2：项目空闲且无任务 → 寻找改进机会
-        idle = get_idle_count()
-        log(f"项目空闲，idle 次数={idle}")
-        brief_items.append(f"idle 次数: {idle}")
-
-        if idle >= 3:
-            brief_items.append("🔴 连续未找到改进机会")
-            brief_items.append("需用户干预")
-            brief_need_action = True
-            set_idle_count(idle)
+    # 1. 检测/拉起 pipeline
+    running = pipeline_running()
+    action = "已在运行"
+    if not running:
+        if start_pipeline():
+            action = "已拉起"
         else:
-            changed, result = try_optimize(proj)
-            if changed:
-                set_idle_count(0)
-                brief_items.append("动作: 自我改进")
-                brief_items.append(f"结果: {result}")
-                log("改进实施完成")
-            else:
-                set_idle_count(idle + 1)
-                brief_items.append("动作: 尝试改进")
-                brief_items.append(f"结果: {result} (idle {idle}→{idle+1})")
-                log(f"改进无实质变更: {result}，idle {idle} → {idle+1}")
+            action = "拉起失败"
 
-    # 产出结构化 JSON，由本脚本调用 card-template.py 发送
-    now = datetime.now()
-    rows = [
-        {"label": "项目", "value": proj, "alert": False},
-        {"label": "阶段", "value": stage, "alert": False},
-        {"label": "进度", "value": f"已完成 {total - pending}/{total}"
-         + (f"，待完成 {pending}" if pending > 0 else "，全部完成"), "alert": False},
-    ]
-    if stage != "idle" or pending > 0:
-        # 从 tasks/INDEX 读取当前 in_progress 的任务
-        active_task = _get_active_task(proj)
-        # 用 monitor.py card 读取派发时长
-        health = _get_task_health(proj)
-        if active_task:
-            task_id = active_task["id"]
-            task_title = active_task["title"]
-            worker = active_task["worker"]
-            # monitor.py card 输出: cards[].{id, duration_min, stuck, ...}
-            matched = next((t for t in health.get("cards", []) if t.get("id") == task_id), None)
-            duration = matched.get("duration_min", 0) if matched else 0
-            stuck = matched.get("stuck", False) if matched else False
-            duration_txt = f" | 已 {duration}分钟" if duration > 0 else ""
-            # 任务编号单独一行，在任务名称上方
-            rows.append({"label": "任务编号", "value": task_id, "alert": stuck})
-            rows.append({"label": "任务名称", "value": task_title, "alert": stuck})
-            rows.append({"label": "Worker", "value": f"{worker}{duration_txt}", "alert": stuck})
-            rows.append({"label": "完成", "value": f"{active_task['progress']}%", "alert": stuck})
-        else:
-            # 无 in_progress 任务但有 pending → 准备派发
-            rows.append({"label": "当前", "value": "等待派发", "alert": False})
-        idle = 0
-    else:
-        idle = get_idle_count()
-        rows.append({"label": "当前", "value": "自我改进", "alert": False})
-        rows.append({"label": "idle 次数", "value": str(idle), "alert": False})
+    # 2. 读 status.json 展示
+    st = read_status()
+    rows = build_rows(st)
 
-    healthy = not brief_need_action
+    healthy = True
     footnote = ""
-    if brief_need_action:
-        footnote = "🔴 连续未找到改进机会，需用户干预"
-    elif idle >= 2:
-        footnote = f"idle 计数 {idle}，接近阈值"
+    if not st:
+        healthy = False
+        footnote = "pipeline 未启动且无状态记录"
+    elif action == "拉起失败":
+        healthy = False
+        footnote = "pipeline 拉起失败，需人工检查"
+    elif action == "已拉起":
+        footnote = "pipeline 已由心跳拉起"
 
     data = {
         "card": "自动开发",
@@ -498,13 +167,13 @@ def main() -> int:
         "footnote": footnote,
     }
 
-    # 产出结构化 JSON 文件，由心跳入口统一发送
+    # 3. 写卡片 JSON（agent-heartbeat 的 heartbeat-run.py 消费）
     data_dir = HERMES_HOME / ".tmp"
     data_dir.mkdir(exist_ok=True)
     json_path = data_dir / "autodev-data.json"
     json_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    print(f"[autodev-heartbeat] ✅ JSON written: {json_path}")
-    log("AutoDev 心跳完成")
+    print(f"{LOG_TAG} ✅ JSON written: {json_path}")
+    log(f"pipeline: {action} | 项目={st.get('project', '?')} 阶段={st.get('stage', '?')}")
     return 0
 
 

@@ -28,7 +28,8 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timedelta
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -37,6 +38,7 @@ ROOT = HERMES_HOME / ".autodev"
 PROJECTS_DIR = ROOT / "projects"
 
 sys.path.insert(0, str(Path(__file__).parent))
+import config as cfg  # noqa: WPS433 — 活跃项目唯一源头
 from log import info, warn, error  # noqa: WPS433
 
 
@@ -81,6 +83,96 @@ def _advance(name: str, new_stage: str) -> None:
     st["attempts"] = 0
     _save_state(name, st)
     info(name, "PIPELINE", f"阶段推进: {old} → {new_stage}")
+    _write_status(name, new_stage)
+
+
+def _write_status(project: str, stage: str, **extra) -> None:
+    """写全局 status.json（心跳接口的唯一数据源，张老师 2026-08-30）。
+
+    数据流：pipeline 干活 → 写 status.json → heartbeat-api 读并展示。
+    每 30s 心跳更新一次 pipeline_heartbeat 时间戳，心跳接口据此判定进程死活。
+    """
+    try:
+        total, done, failed = _count_tasks(project)
+        task = _get_active_task_snapshot(project)
+        payload = {
+            "project": project,
+            "stage": stage,
+            "total": total,
+            "done": done,
+            "failed": failed,
+            "task": task,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "pipeline_heartbeat": time.time(),
+        }
+        payload.update(extra)
+        p = ROOT / "status.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                     encoding="utf-8")
+    except Exception as e:
+        warn(project, "PIPELINE", f"status.json 写入失败(非致命): {e}")
+
+
+def _get_active_task_snapshot(project: str) -> dict:
+    """读当前 in_progress 任务快照（编号/名称/worker/进度）。"""
+    for idx_path, status_col, worker_col in [
+        (PROJECTS_DIR / project / "tasks" / "INDEX.md", 2, 4),
+        (PROJECTS_DIR / project / "optimizations" / "INDEX.md", 3, None),
+    ]:
+        if not idx_path.exists():
+            continue
+        for line in idx_path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s.startswith(("| T-", "| RQA-", "| OPT-")):
+                continue
+            cols = [c.strip() for c in s.split("|")][1:-1]
+            if len(cols) > status_col and cols[status_col] == "in_progress":
+                return {
+                    "id": cols[0],
+                    "title": cols[1],
+                    "worker": (cols[worker_col] if worker_col is not None and len(cols) > worker_col else "-") or "-",
+                    "progress": _card_progress(idx_path.parent, cols[0]),
+                }
+    return {}
+
+
+def _card_progress(project_dir: Path, task_id: str) -> str:
+    """读任务卡 checklist 完成百分比。"""
+    for cand in [project_dir / f"{task_id}.md", project_dir / "cards" / f"{task_id}.md"]:
+        if cand.exists():
+            try:
+                content = cand.read_text(encoding="utf-8")
+                done = content.count("- [x]")
+                total = done + content.count("- [ ]")
+                if total > 0:
+                    return str(round(done / total * 100))
+            except OSError:
+                pass
+    return "?"
+
+
+def _count_tasks(project: str) -> tuple[int, int, int]:
+    """返回 (total, done, failed)。合并 tasks/ + optimizations/ 两清单。"""
+    total = done = failed = 0
+    for idx_path, status_col in [
+        (PROJECTS_DIR / project / "tasks" / "INDEX.md", 2),
+        (PROJECTS_DIR / project / "optimizations" / "INDEX.md", 3),
+    ]:
+        if not idx_path.exists():
+            continue
+        for line in idx_path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s.startswith(("| T-", "| RQA-", "| OPT-")):
+                continue
+            cols = [c.strip() for c in s.split("|")][1:-1]
+            if len(cols) > status_col and cols[1]:
+                total += 1
+                if cols[status_col] == "completed":
+                    done += 1
+                elif cols[status_col] == "failed":
+                    failed += 1
+    return total, done, failed
 
 
 def _project_path(name: str) -> Path:
@@ -423,7 +515,16 @@ def run_full_pipeline(
     # Determine where to start
     current_stage = start_stage or st.get("stage", "idle")
     if current_stage not in STAGE_HANDLERS:
-        warn(project, "PIPELINE", f"Invalid stage '{current_stage}'. Use one of: {list(STAGE_HANDLERS.keys())}")
+        # idle/未知阶段：有 pending 任务 → 从 step0 起跑（停滞自愈，原 heartbeat
+        # 的"踢一脚"逻辑收口于此）；无任务 → 写一次状态后正常退出
+        if _count_pending_tasks(project) > 0:
+            info(project, "PIPELINE",
+                 f"stage={current_stage} 但有 pending 任务，自动从 step0 起跑（停滞自愈）")
+            current_stage = "step0"
+        else:
+            info(project, "PIPELINE", "无 pending 任务，pipeline 空闲退出")
+            _write_status(project, "idle")
+            return 0
 
     info(project, "PIPELINE", f"Starting pipeline at stage={current_stage} (loop={loop}, dry_run={dry_run})")
 
@@ -495,7 +596,8 @@ Examples:
   python3 pipeline.py planning fallback
 """,
     )
-    ap.add_argument("--project", default="fallback", help="项目名称 (default: fallback)")
+    ap.add_argument("--project", default=None,
+                    help="项目名称（缺省取 config.json 的 active_project）")
     ap.add_argument("--loop", action="store_true", help="一轮跑完后自动回 Step 0 循环")
     ap.add_argument("--dry-run", action="store_true", help="只读不写")
 
@@ -506,7 +608,9 @@ Examples:
         sub.add_parser(stage_name, help=f"仅执行 [{stage_name}] 阶段")
 
     args = ap.parse_args()
-    project = args.project
+    # 数据源唯一原则（张老师 2026-08-30）：项目名不再硬编码默认值，
+    # 一律由 config.py 解析（CLI 显式值 > config.json active_project > 兜底）。
+    project = cfg.resolve_project(args.project)
 
     if args.command in STAGE_HANDLERS:
         # Run a single stage

@@ -29,10 +29,24 @@ NormDist-Skills 是自建技能库，遵循 [Agent Skills](https://agentskills.i
 
 | 运行时 | 技能安装路径 |
 |--------|-------------|
-| **Hermes** | `${HERMES_SKILL_DIR}/normdist/` |
+| **Hermes** | `{HERMES_HOME}/skills/normdist/` |
 | **OpenClaw** | `{baseDir}/normdist/` |
 
+> `HERMES_HOME` 是 Hermes 的官方环境变量，**不要硬编码 `~/.hermes`**：普通安装默认为 `~/.hermes`，但 profile 模式 / 容器模式下该值不同。未设置时可用 `dirname "$(hermes config path)"` 推导。
+
 仓库内的技能文件统一存放在 `NormDist-Skills/skills/` 文件夹中；安装到智能体时，将 `skills/` 下的各技能目录复制到对应安装路径的 `normdist/` 子目录下即可。
+
+## Hermes 路径解析
+
+**官方定义：** Hermes 用环境变量 `HERMES_HOME` 定位所有状态（配置、记忆、技能、会话）。**不同操作系统、不同安装方式（普通安装 / 容器 / profile 模式）下该路径都不同，不要硬编码 `~/.hermes`。**
+
+| 方式 | 说明 |
+|------|------|
+| 环境变量 | `HERMES_HOME`（官方权威；profile 模式、容器模式下该值会变） |
+| CLI 推导 | `dirname "$(hermes config path)"` —— 不依赖环境变量，最稳 |
+| 默认值 | 未设置时为 `~/.hermes`（`$HOME/.hermes`） |
+
+Hermes 技能目录 = `{HERMES_HOME}/skills/`，本仓库技能装到 `{HERMES_HOME}/skills/normdist/`。
 
 ## 仓库结构
 

@@ -2,6 +2,10 @@
 """AutoDev 统一日志模块。按天归档到 {HERMES_HOME}/.autodev/logs/。
 
 格式: [时间] [级别] [项目名] [环节] 消息
+
+架构定则（张老师 2026-08-30）：本模块是纯记录基础设施，**零项目依赖**——
+只允许被其他脚本 import（如 config.py 依赖本模块写日志），本身绝不 import
+任何 autodev 项目内脚本，也绝不反向依赖 config/log 之外的模块。
 """
 from __future__ import annotations
 

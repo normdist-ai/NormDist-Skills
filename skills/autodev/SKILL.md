@@ -1,7 +1,7 @@
 ---
 name: autodev
 description: "AutoDev PDCA 自动开发技能。触发：autodev, 自动开发, 开发技能, 软件开发生成, 自动开发系统, 开发系统, 软件开发, AD, ADS。"
-version: 1.9.0
+version: 1.9.1
 author: normdist
 license: MIT
 platforms: [linux, windows]
@@ -48,6 +48,7 @@ init → record_requirements → loop_engine(planning) → sync_index(add)
 | **实弹验收** | 见 `references/acceptance-real-format-and-ledger-pitfalls-20260829.md` | 单测全绿 ≠ 触发器生效：实弹请求后 `grep` 计数为 0 即没触发；台账不可信以 `pgrep` 为准 |
 | **部署重启** | `deploy.py restart --project X [--wait 45]` | 验收通过后自动跑；杀旧进程→启动→健康检查→版本比对 |
 | **双远端推** | `push.py --project X --msg "..." [--ci] [--optimize]` | gitea+gitee+回流 |
+| **配置收口** | `import config as cfg` | 🔴 config.json 唯一读写入口 + 活跃项目唯一定义点（张老师 08-30）。禁止脚本直读 config.json；项目名一律 `cfg.resolve_project(args.project)`；HERMES_HOME 只用 `cfg.HERMES_HOME`。详见 `references/config-centralization-active-project.md` |
 | **停止/回退** | `worker_talk.py {revert,revert-status,send,snapshot} --project X --task-id T --repo /p` | **四个子命令，别用 `status`（不存在，会 argparse 报错）**：`revert-status`=只读报告是否偏离基线（查状态用这个，不动手）；`revert`=优雅停止+退回派发基线（禁止 pkill -9，铁律19）；`send`=向已有 session 追加消息；`snapshot`=记录 git 状态快照 |
 | **需求 CRUD** | `requirements_crud.py add\|list\|get\|update\|delete --project X` | 权威文档 `REQUIREMENTS.md` |
 | **日志分析** | `log_analysis.py analyze\|create --project X [--since 24h]` | 挖掘候选 |
@@ -92,18 +93,21 @@ idle → step0 → planning → executing → checking → acting → step0 → 
 | **Step 3** | 九重验证 + 需求对标检查 | `verify.py --project X [--task-id] [--smoke]` |
 | **Step 4** | 验收通过→`deploy.py restart`→commit + 双远端 push + auto-advance | `deploy.py restart` + `push.py --project X --msg "..." --ci --optimize` |
 
-### 心跳「不打扰/踢一脚」规则
+### 心跳架构（张老师 2026-08-30 定调）
 
-**核心（铁律，张老师 2026-08-28 12:38 二次纠正）：**
-心跳技能（agent-heartbeat cron）→ 调 AutoDev 心跳接口 `heartbeat_autodev.py` 只是"踢一脚"；**心跳接口内部必须判断 AutoDev 自己的工作状态再决定是否派工**——不判断我（Hermes agent）的会话活跃度。
+**pipeline 是唯一工作流。心跳只激活 pipeline，不含工作流。monitor 监控 pipeline。pipeline 通过 executor 调用各种工具干活。**
+
+- **心跳接口 = `heartbeat-api.py`（技能内唯一）**：只做两件事——①检测 pipeline 在不在跑，不在则后台拉起（不传 `--project`，pipeline 自己读 config.json）；②读 `status.json` 输出卡片 JSON。不派发、不推进状态机、不解红锁、不做优化回流。
+- **数据流（数据源唯一）**：pipeline 干活 → 写 `~/.hermes/.autodev/status.json` → heartbeat-api 读并展示。
+- **停滞自愈归 pipeline**：stage=idle 但有 pending 任务 → pipeline 自动从 step0 起跑（原 heartbeat 的"踢一脚"逻辑收口于此）。
+- 原 `heartbeat_autodev.py`（507 行胖脚本）已于 2026-08-30 删除，职责拆分：红锁巡检→monitor、停滞自愈→pipeline、派发→execute/dispatch、优化回流→heartbeat_optimize.py。
 
 | 场景 | 动作 |
 |------|------|
-| `count_in_progress_tasks(proj) > 0` | **跳过派工**（AutoDev 正在干活，不打扰；只保留安灯巡检等只读环节） |
-| worker 全忙（`worker_manager.py list` 无 idle） | **饱和等待**，跳过派发 |
-| in_progress==0 且有 pending 且有 idle worker | **才 dispatch_pending** |
-| idle + 有未完成 | **踢一脚**：set step0 |
-| idle + 全完成 | 进入优化环节 |
+| pipeline 不在运行 | heartbeat-api 后台拉起（`start_new_session` 独立进程组） |
+| pipeline 在运行 | no-op，读 status.json 展示 |
+| stage=idle 且有 pending | pipeline 停滞自愈：自动从 step0 起跑 |
+| stage=idle 且无 pending | pipeline 空闲退出，status.json 记 idle |
 
 **⚠️ 历史事故（2026-08-28 12:30）：** 心跳在 T-1059 执行中仍触发 dispatch_pending，拉起 T-1054/T-1056 → 4 卡并发、同文件写冲突、红灯锁连环触发。修复即上述第一行规则（见 `references/dispatch-concurrency-race.md`）。
 

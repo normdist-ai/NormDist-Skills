@@ -49,10 +49,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import activity  # noqa: WPS433 — 任务活跃度探针（外部只读，不侵入 IDE）
+import config as cfg  # noqa: WPS433 — config.json 唯一读写入口 + 活跃项目唯一定义点
 from log import info, warn, error  # noqa: WPS433
 
-HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home())))
-AUTODEV_DIR = HERMES_HOME / ".autodev"
+# HERMES_HOME / AUTODEV_DIR 统一由 config.py 解析（官方 HERMES_HOME 环境变量 →
+# hermes CLI 推导 → ~/.hermes 兜底）。张老师 2026-08-30：不同 OS/安装方式路径
+# 不同，禁止在脚本内各自硬编码 ~/.hermes。
+HERMES_HOME = cfg.HERMES_HOME
+AUTODEV_DIR = cfg.AUTODEV_DIR
 LOG_DIR = AUTODEV_DIR / "logs"
 DEFAULT_POLL_INTERVAL = 5
 DEFAULT_STALL_SECONDS = 30
@@ -60,15 +64,11 @@ DEFAULT_MAX_TIMEOUT = 600
 
 
 def _resolve_repo(project: str) -> str | None:
-    """从 autodev config.json 读项目仓库路径。"""
-    try:
-        cfg = json.loads((AUTODEV_DIR / "config.json").read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    for p in cfg.get("projects", []):
-        if isinstance(p, dict) and p.get("name") == project:
-            return p.get("path")
-    return None
+    """从 autodev config.json 读项目仓库路径。
+
+    收口：config.json 读写统一走 config.py（张老师 2026-08-30 定则）。
+    """
+    return cfg.project_path(project)
 
 
 # ============================================================
@@ -923,11 +923,9 @@ DIGEST_ENV_DISABLE = "AUTODEV_MONITOR_DIGEST"
 
 
 def _digest_interval() -> int:
-    try:
-        cfg = json.loads((AUTODEV_DIR / "config.json").read_text(encoding="utf-8"))
-        return int(cfg.get("monitor_digest_interval_sec", DIGEST_INTERVAL_SEC))
-    except Exception:
-        return DIGEST_INTERVAL_SEC
+    """读 config.json monitor_digest_interval_sec。收口：走 config.py。"""
+    return int(cfg.get("monitor_digest_interval_sec", DIGEST_INTERVAL_SEC)
+               or DIGEST_INTERVAL_SEC)
 
 
 def _digest_action(r: dict) -> str:
@@ -940,23 +938,15 @@ def _digest_action(r: dict) -> str:
 
 
 def _active_project() -> str | None:
-    """读 config.json 的 active_project（当前活跃项目）。未配置返回 None。"""
-    try:
-        cfg = json.loads((AUTODEV_DIR / "config.json").read_text(encoding="utf-8"))
-        return cfg.get("active_project") or None
-    except Exception:
-        return None
+    """当前活跃项目。收口：唯一来源是 config.json 的 active_project（config.py）。"""
+    return cfg.active_project()
 
 
 def _agent_name() -> str:
     """报告人员名：只读 config.json 的 agent_name 字段，不解析 SOUL.md（零 token）。
     由各代理执行 init.py 时填入自己的名字（张老师 2026-08-30 定则）；
     字段缺失/为空时返回兜底名，绝不回退去读 SOUL。"""
-    try:
-        cfg = json.loads((AUTODEV_DIR / "config.json").read_text(encoding="utf-8"))
-        return (cfg.get("agent_name") or "").strip() or "Hermes Agent"
-    except Exception:
-        return "Hermes Agent"
+    return cfg.agent_name()
 
 
 def _line_state(project: str) -> str:
@@ -1555,12 +1545,9 @@ def _cmd_start_line(args: argparse.Namespace) -> int:
 
 
 def _retention_days() -> int:
-    """读 config.json monitor_log_retention_days，缺省 30。"""
-    try:
-        cfg = json.loads((AUTODEV_DIR / "config.json").read_text(encoding="utf-8"))
-        return int(cfg.get("monitor_log_retention_days", RETENTION_DEFAULT))
-    except Exception:
-        return RETENTION_DEFAULT
+    """读 config.json monitor_log_retention_days，缺省 30。收口：走 config.py。"""
+    return int(cfg.get("monitor_log_retention_days", RETENTION_DEFAULT)
+               or RETENTION_DEFAULT)
 
 
 def housekeeping_logs() -> int:
@@ -1587,23 +1574,19 @@ def housekeeping_logs() -> int:
 
 
 def _read_active_flag() -> int:
-    """autodev_active 判据：execute.py 置 1（启动派发），终态清 0。"""
-    try:
-        cfg = json.loads((AUTODEV_DIR / "config.json").read_text(encoding="utf-8"))
-        return int(cfg.get("autodev_active", 0))
-    except Exception:
-        return 0
+    """autodev_active 判据：execute.py 置 1（启动派发），终态清 0。收口：走 config.py。"""
+    return int(cfg.get("autodev_active", 0) or 0)
 
 
 def _write_active_flag(value: int, reason: str = "") -> None:
+    """写 autodev_active（3 字段需一次读-改-写事务，故用 cfg.load/save 单次落盘）。"""
     try:
-        cfg_path = AUTODEV_DIR / "config.json"
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cfg["autodev_active"] = value
+        d = cfg.load()
+        d["autodev_active"] = value
         if reason:
-            cfg["autodev_active_reason"] = reason
-            cfg["autodev_active_ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            d["autodev_active_reason"] = reason
+            d["autodev_active_ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cfg.save(d)
     except Exception:
         pass
 
@@ -2472,31 +2455,35 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_run = sub.add_parser("run", help="监控包装：先监控卡片，后执行子进程")
-    p_run.add_argument("--project", required=True)
+    p_run.add_argument("--project", default=None,
+                  help="项目名（缺省自动读 config.json 的 active_project）")
     p_run.add_argument("--remediate", action="store_true", help="发现僵尸自动纠偏")
     p_run.add_argument("cmd_args", nargs=argparse.REMAINDER)
     p_run.set_defaults(func=cmd_run)
 
     p_card = sub.add_parser("card", help="任务卡片体检")
-    p_card.add_argument("--project", required=True)
+    p_card.add_argument("--project", default=None,
+                  help="项目名（缺省自动读 config.json 的 active_project）")
     p_card.add_argument("--remediate", action="store_true", help="发现僵尸自动纠偏")
     p_card.add_argument("--no-loop-guard", action="store_true", help="关闭重复派发检测")
     p_card.set_defaults(func=cmd_card)
 
     p_daemon = sub.add_parser("daemon", help="监控守护进程（autodev_active=1 期间 30s 巡检）")
-    p_daemon.add_argument("--project", required=True)
+    p_daemon.add_argument("--project", default=None,
+                  help="项目名（缺省自动读 config.json 的 active_project）")
     p_daemon.add_argument("--interval", type=int, default=None, help="巡检周期秒数（默认30）")
     p_daemon.set_defaults(func=cmd_daemon)
 
     p_hk = sub.add_parser("housekeeping", help="手动执行日志滚动清理（30天留存，daemon 每日自动跑）")
-    p_hk.add_argument("--project", default="autodev")
     p_hk.set_defaults(func=lambda a: (print(f"清理完成: 删除{housekeeping_logs()}个超期日志"), 0)[1])
 
     p_ensure = sub.add_parser("ensure", help="确保 daemon 在跑（幂等：在跑 no-op，没跑拉起）——技能调用时的标准入口")
-    p_ensure.add_argument("--project", required=True)
+    p_ensure.add_argument("--project", default=None,
+                  help="项目名（缺省自动读 config.json 的 active_project）")
     p_ensure.set_defaults(func=_cmd_ensure)
     p_watchdog = sub.add_parser("watchdog", help="daemon 健康兜底（systemd/cron 定时调用）：不健康则自动 ensure 拉起")
-    p_watchdog.add_argument("--project", required=True)
+    p_watchdog.add_argument("--project", default=None,
+                  help="项目名（缺省自动读 config.json 的 active_project）")
     p_watchdog.set_defaults(func=_cmd_watchdog)
 
     p_stop = sub.add_parser("stop", help="优雅停止 daemon")
@@ -2505,7 +2492,8 @@ def main() -> int:
     p_stopline = sub.add_parser(
         "stop-line",
         help="项目级停工（张老师 2026-08-30）：落停工旗+优雅停worker+停dispatch/execute+卡片回滚pending+停daemon")
-    p_stopline.add_argument("--project", required=True)
+    p_stopline.add_argument("--project", default=None,
+                  help="项目名（缺省自动读 config.json 的 active_project）")
     p_stopline.add_argument("--reason", default="", help="停工原因（记账+通知）")
     p_stopline.add_argument("--grace", type=float, default=20.0,
                             help="worker 优雅收尾等待秒数（默认20）")
@@ -2514,11 +2502,13 @@ def main() -> int:
     p_startline = sub.add_parser(
         "start-line",
         help="项目级开工（stop-line 的逆操作）：清停工旗+拉起daemon，守望续跑自动重派")
-    p_startline.add_argument("--project", required=True)
+    p_startline.add_argument("--project", default=None,
+                  help="项目名（缺省自动读 config.json 的 active_project）")
     p_startline.set_defaults(func=_cmd_start_line)
 
     p_unlock = sub.add_parser("unlock", help="红灯互锁人工复位（查根因修复后执行，恢复产线）")
-    p_unlock.add_argument("--project", required=True)
+    p_unlock.add_argument("--project", default=None,
+                  help="项目名（缺省自动读 config.json 的 active_project）")
     def _cmd_unlock(a):
         if red_locked():
             RED_LOCK.unlink(missing_ok=True)
@@ -2530,7 +2520,8 @@ def main() -> int:
 
     p_pull = sub.add_parser(
         "pull", help="安灯拉绳（TPS 语义）：绿/黄=呼叫拉黄灯；红=修复确认复位绿+复产")
-    p_pull.add_argument("--project", required=True)
+    p_pull.add_argument("--project", default=None,
+                  help="项目名（缺省自动读 config.json 的 active_project）")
     p_pull.add_argument("--reason", default="", help="拉绳原因（记账本+通知）")
     def _cmd_pull(a):
         proj = a.project
@@ -2570,7 +2561,6 @@ def main() -> int:
     p_pull.set_defaults(func=_cmd_pull)
 
     p_lockstat = sub.add_parser("lockstat", help="查看红灯锁状态")
-    p_lockstat.add_argument("--project", default="autodev")
     p_lockstat.set_defaults(func=lambda a: (print(json.dumps(red_locked(), ensure_ascii=False, indent=1) if red_locked() else "无锁"), 0)[1])
 
     p_watch = sub.add_parser("watch")
@@ -2592,6 +2582,11 @@ def main() -> int:
     p_gitdiff.set_defaults(func=cmd_gitdiff)
 
     args = ap.parse_args()
+    # 数据源唯一原则（张老师 2026-08-30）：monitor 是独立异步运行的脚本，
+    # 不依赖调用方传项目名——未显式指定 --project 时自己读 config.json 的
+    # active_project。显式传参仍优先生效（编排器可定向调度某个项目）。
+    if getattr(args, "project", None) is None:
+        args.project = cfg.resolve_project(None)
     return args.func(args)
 
 

@@ -49,9 +49,15 @@ NormDist-Skills/
 
 ### Hermes
 
+Hermes 用官方环境变量 `HERMES_HOME` 定位技能目录。**不同操作系统、不同安装方式（普通安装 / 容器 / profile 模式）下该路径都不同，不要硬编码 `~/.hermes`。** 解析顺序：环境变量 → `hermes` CLI 推导 → 默认值。
+
 ```bash
-mkdir -p "${HERMES_SKILL_DIR}/normdist"
-cp -r NormDist-Skills/skills/* "${HERMES_SKILL_DIR}/normdist/"
+# 解析 HERMES_HOME（官方定义；未设置时用 hermes CLI 推导，最稳）
+HERMES_HOME="${HERMES_HOME:-$(dirname "$(hermes config path 2>/dev/null)")}"
+[ -z "$HERMES_HOME" ] && HERMES_HOME="$HOME/.hermes"
+
+mkdir -p "$HERMES_HOME/skills/normdist"
+cp -r NormDist-Skills/skills/* "$HERMES_HOME/skills/normdist/"
 ```
 
 ### OpenClaw

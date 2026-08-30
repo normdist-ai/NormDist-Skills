@@ -13,11 +13,29 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO_DIR = Path(__file__).resolve().parent
+REPO_DIR = Path(__file__).resolve().parent.parent  # 仓库根目录（sync-all.py 在 scripts/ 下）
 REMOTES = ["origin", "github", "gitee"]
 
 # 技能安装源目录：Hermes 本地技能库（自建技能在 normdist/ 下）
-DEFAULT_SRC = Path("~/.hermes/skills/normdist")
+# 官方定义：HERMES_HOME 环境变量 → hermes CLI 推导 → 默认 ~/.hermes。绝不硬编码跨平台路径。
+def resolve_hermes_home() -> Path:
+    env = os.environ.get("HERMES_HOME")
+    if env:
+        return Path(env)
+    try:
+        # hermes config path 返回 {HERMES_HOME}/config.yaml，取父目录
+        r = subprocess.run(["hermes", "config", "path"], capture_output=True,
+                           text=True, timeout=15)
+        p = r.stdout.strip()
+        if p and r.returncode == 0:
+            return Path(p).parent
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    return Path(os.path.expanduser("~/.hermes"))
+
+
+def hermes_skills_dir() -> Path:
+    return resolve_hermes_home() / "skills" / "normdist"
 
 # 复制技能时排除的项（运行时状态 / 缓存 / 备份 / VCS）
 RSYNC_EXCLUDE = [
@@ -68,14 +86,19 @@ def check() -> int:
 
 
 def push() -> int:
-    """推送本地 main 到三端远端。"""
+    """推送本地 main 到三端远端。
+
+    注意：git push 的输出走 stderr，不能靠 stdout 判成功；以 returncode 为准。
+    """
     if git("status", "--porcelain"):
         sys.exit("工作区有未提交改动，先 git commit 再 push")
     failed = []
     for r in REMOTES:
         print(f"推送 -> {r} ...", flush=True)
-        ok = git("push", r, "main", check=False)
-        print(f"  {'✓' if ok else '✗'}")
+        p = subprocess.run(["git", "push", r, "main"], cwd=REPO_DIR,
+                           capture_output=True, text=True)
+        ok = p.returncode == 0
+        print(f"  {'✓' if ok else '✗ ' + p.stderr.strip()[:200]}")
         if not ok:
             failed.append(r)
     if failed:
@@ -104,8 +127,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="NormDist-Skills 三端同步")
     ap.add_argument("--push", action="store_true", help="推送本地到三端")
     ap.add_argument("--skill", help="复制指定技能到 skills/ 目录")
-    ap.add_argument("--src", default=str(DEFAULT_SRC),
-                    help=f"技能源目录（默认 {DEFAULT_SRC}）")
+    ap.add_argument("--src", default=str(hermes_skills_dir()),
+                    help="技能源目录（默认从 HERMES_HOME 推导）")
     args = ap.parse_args()
 
     if args.skill:
