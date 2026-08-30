@@ -24,7 +24,11 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).parent
 ROOT = SCRIPTS_DIR.parent  # autodev skill root
 sys.path.insert(0, str(SCRIPTS_DIR))
+import config as cfg  # noqa: E402 — 活跃项目唯一源头
 from log import info, warn, error  # noqa: E402
+
+# 测试目标项目：数据源唯一原则，默认活跃项目，可用 --project 定向测试其他项目
+TEST_PROJECT = cfg.resolve_project(None)
 
 RESULTS: list[dict] = []
 
@@ -99,7 +103,7 @@ def s1_dispatcher_smoke(ide: str, tag: str) -> bool:
 
 def _new_task(task_id: str, title: str, detail: str, timeout_s: int | None = None) -> None:
     cmd = [sys.executable, str(SCRIPTS_DIR / "sync_index.py"), "add",
-           "--project", "fallback", "--id", task_id,
+           "--project", TEST_PROJECT, "--id", task_id,
            "--title", title, "--detail", detail, "--complexity", "S"]
     rc, out = _sh(cmd, timeout=30)
     if rc != 0:
@@ -107,9 +111,8 @@ def _new_task(task_id: str, title: str, detail: str, timeout_s: int | None = Non
 
 
 def _task_status(task_id: str) -> str:
-    idx = ROOT / ".autodev-state" / "projects" / "fallback" / "tasks" / "INDEX.md"
-    # 实际路径兼容：状态文件在 ~/.hermes/.autodev/
-    idx = Path.home() / ".hermes/.autodev/projects/fallback/tasks/INDEX.md"
+    # 数据源唯一：项目名走 TEST_PROJECT（不再硬编码 fallback）
+    idx = Path.home() / ".hermes/.autodev/projects" / TEST_PROJECT / "tasks" / "INDEX.md"
     if not idx.exists():
         return "unknown"
     for ln in idx.read_text(encoding="utf-8").splitlines():
@@ -127,7 +130,7 @@ def s1_hello_e2e(ide: str, tag: str) -> bool:
               f"在仓库根目录创建 {target}，内容为 print('hello {tag}')，运行验证输出。")
     rc, out = _sh(
         [sys.executable, str(SCRIPTS_DIR / "dispatch.py"),
-         "--project", "fallback", "--repo", str(REPO),
+         "--project", TEST_PROJECT, "--repo", str(REPO),
          "--task-id", tid, "--worker", ide],
         timeout=900,
     )
@@ -135,7 +138,7 @@ def s1_hello_e2e(ide: str, tag: str) -> bool:
     file_ok = (REPO / target).exists()
     vrc, vout = _sh(
         [sys.executable, str(SCRIPTS_DIR / "verify.py"),
-         "--project", "fallback", "--repo", str(REPO), "--task-id", tid],
+         "--project", TEST_PROJECT, "--repo", str(REPO), "--task-id", tid],
         timeout=120,
     )
     try:
@@ -160,7 +163,7 @@ def s2_parallel(ide_a: str, ide_b: str) -> bool:
     # auto 模式：FIFO 扫 pending，双 worker 并行
     rc, out = _sh(
         [sys.executable, str(SCRIPTS_DIR / "dispatch.py"),
-         "--project", "fallback", "--repo", str(REPO)],
+         "--project", TEST_PROJECT, "--repo", str(REPO)],
         timeout=1200,
     )
     sa, sb = _task_status(tids[0]), _task_status(tids[1])
@@ -177,7 +180,7 @@ def s2_retry_isolation(ide: str) -> bool:
               "在仓库根目录创建 /proc/1/cant_write.py（只读路径，必失败）。")
     rc, out = _sh(
         [sys.executable, str(SCRIPTS_DIR / "dispatch.py"),
-         "--project", "fallback", "--repo", str(REPO),
+         "--project", TEST_PROJECT, "--repo", str(REPO),
          "--task-id", tid, "--worker", ide],
         timeout=1800,
     )
@@ -209,7 +212,7 @@ def s3_timeout(ide: str) -> bool:
               "创建 timeout_probe.py：import time; time.sleep(120); print('done')，并运行它。")
     rc, out = _sh(
         [sys.executable, str(SCRIPTS_DIR / "dispatch.py"),
-         "--project", "fallback", "--repo", str(REPO),
+         "--project", TEST_PROJECT, "--repo", str(REPO),
          "--task-id", tid, "--worker", ide, "--timeout", "5"],
         timeout=600,
     )
