@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""AutoDev 心跳接口脚本（唯一，张老师 2026-08-30 定调）。
+"""AutoDev 心跳接口脚本（唯一，张老师 2026-08-30/31 定调）。
 
-心跳接口职责边界（严格限定，不承载任何工作流）：
-  1. 检测 pipeline 是否在运行 → 不在则启动 pipeline（后台、不阻塞）
-  2. 读 status.json → 输出心跳卡片 JSON（显示数据）
+心跳是"开关"，pipeline 才是"总路径"。心跳自己不动手，只做两件事：
+  1. 先读数据（config.json + status.json）→ 判断活跃项目的工作是否完结
+  2. 未完结 → 才拉起 pipeline（后台、不阻塞）；已完结 → 不拉，空转无意义
 
-不做的事（全部归 pipeline / monitor / execute）：
+决策顺序（张老师 2026-08-31 明确）：
+  先读配置/数据 → 再决定是否拉起 pipeline。
+  不是"看 pipeline 死没死"，而是"看活干完没有"。
+
+不做的事（全部归 pipeline / monitor / executor 工具脚本）：
   - 不派发任务、不推进状态机、不解红锁、不做优化回流
-  - 不读项目细节（任务卡、INDEX、需求）——显示数据全部来自 status.json
+  - 不改任务卡状态（那是 sync_index/dispatch 等工具脚本的职责）
 
 数据流（数据源唯一原则）：
-  pipeline 干活 → 写 status.json → 本脚本读并展示
-  项目名：读 config.json 的 active_project（经 config.py 唯一入口）
+  pipeline 干活 → 写 status.json → 本脚本读并决策/展示
+  项目名：config.json 的 active_project（经 config.py 唯一入口）
 """
 import json
 import os
@@ -26,6 +30,7 @@ HERMES_HOME = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
 AUTODEV_DIR = HERMES_HOME / ".autodev"
 SCRIPTS = Path(__file__).parent
 PIPELINE = SCRIPTS / "pipeline.py"
+MONITOR = SCRIPTS / "monitor.py"
 STATUS_FILE = AUTODEV_DIR / "status.json"
 
 LOG_TAG = "[autodev-heartbeat]"
@@ -95,14 +100,39 @@ def start_pipeline() -> bool:
 # ── 2. 状态展示（读 status.json） ──────────────────────────────
 
 def read_status() -> dict:
-    """读 pipeline 写的 status.json。缺失/损坏返回空 dict（卡片显示未知）。"""
+    """读 pipeline 写的 status.json。缺失/损坏返回空 dict。"""
     try:
         return json.loads(STATUS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
 
-def build_rows(st: dict) -> list[dict]:
+def should_launch(st: dict, running: bool) -> tuple[bool, str]:
+    """决定是否拉起 pipeline。先读数据再决策（张老师 2026-08-31）。
+
+    决策依据：看"活干完没有"，不是看"进程死没死"。
+      - 无状态记录 → 拉（首次运行或状态丢失）
+      - 已在运行 → 不拉（避免重复）
+      - pending > 0 → 拉（有未完成任务）
+      - stage 非 idle → 拉（中途异常退出，续跑）
+      - 否则（pending==0 且 stage==idle）→ 不拉，工作完结
+    """
+    if not st:
+        return True, "无状态记录（首次运行或状态丢失），拉起 pipeline"
+    if running:
+        return False, "pipeline 已在运行"
+    pending = int(st.get("pending") or 0)
+    total = int(st.get("total") or 0)
+    done = int(st.get("done") or 0)
+    stage = st.get("stage", "idle")
+    if pending > 0:
+        return True, f"有 {pending} 个未完成任务，拉起 pipeline"
+    if stage != "idle":
+        return True, f"stage={stage} 未完结且进程不在，拉起续跑"
+    return False, f"工作完结（{done}/{total} 完成），无需拉起"
+
+
+def build_rows(st: dict, action: str = "", reason: str = "") -> list[dict]:
     """status.json → 心跳卡片 rows。"""
     if not st:
         return [
@@ -112,15 +142,17 @@ def build_rows(st: dict) -> list[dict]:
     rows = []
     proj = st.get("project", "-")
     stage = st.get("stage", "-")
-    total = st.get("total", 0)
-    done = st.get("done", 0)
-    failed = st.get("failed", 0)
+    total = int(st.get("total") or 0)
+    done = int(st.get("done") or 0)
+    failed = int(st.get("failed") or 0)
+    pending = int(st.get("pending") or 0)
     task = st.get("task") or {}
     stage_alert = stage in ("checking", "acting") and failed > 0
 
     rows.append({"label": "项目", "value": proj, "alert": False})
     rows.append({"label": "阶段", "value": stage, "alert": stage_alert})
     rows.append({"label": "进度", "value": f"完成 {done}/{total}"
+                 + (f"，待办 {pending}" if pending else "")
                  + (f"，失败 {failed}" if failed else ""), "alert": failed > 0})
     if task.get("id"):
         stuck = bool(task.get("stuck"))
@@ -129,51 +161,46 @@ def build_rows(st: dict) -> list[dict]:
         rows.append({"label": "Worker", "value": task.get("worker", "-"), "alert": stuck})
         rows.append({"label": "完成", "value": f"{task.get('progress', '?')}%", "alert": stuck})
     rows.append({"label": "更新", "value": st.get("updated_at", "-"), "alert": False})
+    if action:
+        rows.append({"label": "动作", "value": action, "alert": action == "拉起失败"})
     return rows
 
 
 def main() -> int:
     log("AutoDev 心跳触发")
 
-    # 1. 检测/拉起 pipeline
-    running = pipeline_running()
-    action = "已在运行"
-    if not running:
-        if start_pipeline():
-            action = "已拉起"
-        else:
-            action = "拉起失败"
-
-    # 2. 读 status.json 展示
+    # 1. 先读数据（决策的前提，不是拉起之后才读）
     st = read_status()
-    rows = build_rows(st)
+    running = pipeline_running()
 
-    healthy = True
-    footnote = ""
-    if not st:
-        healthy = False
-        footnote = "pipeline 未启动且无状态记录"
-    elif action == "拉起失败":
-        healthy = False
-        footnote = "pipeline 拉起失败，需人工检查"
-    elif action == "已拉起":
-        footnote = "pipeline 已由心跳拉起"
+    # 2. 根据数据决策要不要拉起
+    launch, reason = should_launch(st, running)
+    if not launch:
+        action = "保持现状"
+    elif start_pipeline():
+        action = "已拉起"
+    else:
+        action = "拉起失败"
 
+    # 3. 出卡片
+    rows = build_rows(st, action, reason)
+    healthy = not (action == "拉起失败" or (not st and action == "已拉起"))
     data = {
         "card": "自动开发",
         "icon": "🤖",
         "healthy": healthy,
         "rows": rows,
-        "footnote": footnote,
+        "footnote": reason if action == "保持现状" else (
+            "pipeline 拉起失败，需人工检查" if action == "拉起失败" else
+            "pipeline 已由心跳拉起" if action == "已拉起" else ""),
     }
 
-    # 3. 写卡片 JSON（agent-heartbeat 的 heartbeat-run.py 消费）
     data_dir = HERMES_HOME / ".tmp"
     data_dir.mkdir(exist_ok=True)
     json_path = data_dir / "autodev-data.json"
     json_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     print(f"{LOG_TAG} ✅ JSON written: {json_path}")
-    log(f"pipeline: {action} | 项目={st.get('project', '?')} 阶段={st.get('stage', '?')}")
+    log(f"{action} | {reason}")
     return 0
 
 

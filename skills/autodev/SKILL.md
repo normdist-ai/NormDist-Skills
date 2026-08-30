@@ -1,7 +1,7 @@
 ---
 name: autodev
 description: "AutoDev PDCA 自动开发技能。触发：autodev, 自动开发, 开发技能, 软件开发生成, 自动开发系统, 开发系统, 软件开发, AD, ADS。"
-version: 1.9.1
+version: 1.9.2
 author: normdist
 license: MIT
 platforms: [linux, windows]
@@ -93,21 +93,55 @@ idle → step0 → planning → executing → checking → acting → step0 → 
 | **Step 3** | 九重验证 + 需求对标检查 | `verify.py --project X [--task-id] [--smoke]` |
 | **Step 4** | 验收通过→`deploy.py restart`→commit + 双远端 push + auto-advance | `deploy.py restart` + `push.py --project X --msg "..." --ci --optimize` |
 
-### 心跳架构（张老师 2026-08-30 定调）
+### 分层定则（张老师 2026-08-31 定调，不可越界）
 
-**pipeline 是唯一工作流。心跳只激活 pipeline，不含工作流。monitor 监控 pipeline。pipeline 通过 executor 调用各种工具干活。**
+**pipeline 是唯一工作流（总路径）。心跳是开关。monitor 是外部监控。工具脚本才是手。**
 
-- **心跳接口 = `heartbeat-api.py`（技能内唯一）**：只做两件事——①检测 pipeline 在不在跑，不在则后台拉起（不传 `--project`，pipeline 自己读 config.json）；②读 `status.json` 输出卡片 JSON。不派发、不推进状态机、不解红锁、不做优化回流。
-- **数据流（数据源唯一）**：pipeline 干活 → 写 `~/.hermes/.autodev/status.json` → heartbeat-api 读并展示。
-- **停滞自愈归 pipeline**：stage=idle 但有 pending 任务 → pipeline 自动从 step0 起跑（原 heartbeat 的"踢一脚"逻辑收口于此）。
-- 原 `heartbeat_autodev.py`（507 行胖脚本）已于 2026-08-30 删除，职责拆分：红锁巡检→monitor、停滞自愈→pipeline、派发→execute/dispatch、优化回流→heartbeat_optimize.py。
+| 层 | 脚本 | 职责 | 禁忌 |
+|---|------|------|------|
+| 心跳（开关） | `heartbeat-api.py`（技能内唯一） | 读数据→决策→拉起 pipeline + 出卡片 | 不派发、不推进状态机、不解红锁、不回流、不改任务卡 |
+| 编排（流程） | `pipeline.py` | 读 config.json 判活跃项目完结否；串联阶段；调工具脚本 | 不自己写代码、不自己改任务卡、不重复实现工具已有能力 |
+| 工具（手） | `dispatch.py` `sync_index.py` `verify.py` `push.py` … | 具体动手：派发/标记卡状态/验证/发布 | — |
+| 监控（独立异步） | `monitor.py` | 安灯、停工旗、报告 | **不由 pipeline 调用**——它监控 pipeline，反向依赖即环 |
 
-| 场景 | 动作 |
-|------|------|
-| pipeline 不在运行 | heartbeat-api 后台拉起（`start_new_session` 独立进程组） |
-| pipeline 在运行 | no-op，读 status.json 展示 |
-| stage=idle 且有 pending | pipeline 停滞自愈：自动从 step0 起跑 |
-| stage=idle 且无 pending | pipeline 空闲退出，status.json 记 idle |
+**依赖方向铁律**：`config.py → log.py` 单向。`log.py` 是纯记录基础设施，零项目依赖，绝不反向引用项目内脚本。
+
+### 心跳决策顺序（🔴 核心，2026-08-31 张老师纠正）
+
+**先读数据，再决定是否拉起。不是"看 pipeline 死没死"，而是"看活干完没有"。**
+
+```
+读 config.json（拿 active_project）+ 读 status.json
+        ↓
+should_launch(st, running) 判定
+        ↓
+未完结 → 后台拉起 pipeline   |   已完结 → 不拉，空转无意义
+        ↓
+读 status.json → 出心跳卡片
+```
+
+| 状态 | 判定 | 动作 |
+|------|------|------|
+| 无状态记录（首次/状态丢失） | — | 拉起 |
+| pipeline 已在运行 | 进程活着 | 不拉（避免重复） |
+| pending > 0 | 有未完成任务 | 拉起 |
+| stage 非 idle 且进程不在 | 中途异常退出 | 拉起续跑 |
+| pending == 0 且 stage == idle | **工作完结** | **不拉**（卡片显示 idle） |
+
+- 心跳**不传 `--project`**——pipeline 自己读 config.json（数据源唯一）。
+- 后台拉起用 `subprocess.Popen(start_new_session=True)` 独立进程组，心跳退出不影响 pipeline。
+- **停滞自愈归 pipeline**：stage=idle 但有 pending → pipeline 自动从 step0 起跑（原 heartbeat 的"踢一脚"逻辑收口于此）。
+- 原 `heartbeat_autodev.py`（507 行胖脚本）已于 2026-08-30 删除，职责拆分：红锁巡检→monitor、停滞自愈→pipeline、派发→dispatch、优化回流→heartbeat_optimize.py。
+
+### 🔴 分层与验证陷阱
+
+- **编排层不得重复实现工具层已有能力**。`dispatch.py` 已完整实现验证重试闭环（`_auto_verify_and_retry`，`MAX_ATTEMPTS=3`，耗尽后 `_update_task_status(..., "failed", ...)`），`pipeline.py._stage_executing` 里再写重试循环就是重复劳动 + 双重验证。pipeline 里那组 `max_retries`/`failed_tasks` 是死代码。
+- **`sync_index.py fail/retry/done` 是标记任务卡状态的唯一工具**，编排层不得自己 `read_text`/`write_text` 改 INDEX.md。
+- **判断某能力是否已实现，必须读函数体，不能信 docstring 注释**。本技能曾按 `_stage_executing` 的 docstring（"retry up to 3 times"）判定"重试未实现"，实际重试在 `dispatch.py:774` 完整存在。变量声明（`max_retries = 3`）不等于实现了重试——必须追调用链。
+- **同一数据字段只能有一个计数口径**。`pending` 在 `status.json` 里若用 `total-done-failed` 算，而 pipeline 自己的 `_count_pending_tasks()` 按 `pending|claimed` 状态数，则任务处于 `in_progress` 时两边判断打架——心跳可能拉起已被 pipeline 判定为在跑的任务。必须统一走同一函数。
+- **改完心跳决策必须跑全分支单测**：用 `importlib.util.spec_from_file_location` 加载 `heartbeat-api.py`，对 `should_launch()` 构造 (空状态/已完结/有未完成/中途退出/已在运行) 5 组用例逐一验证，再实测卡片 JSON。
+
+详见 `references/heartbeat-decision-architecture-20260831.md`。
 
 **⚠️ 历史事故（2026-08-28 12:30）：** 心跳在 T-1059 执行中仍触发 dispatch_pending，拉起 T-1054/T-1056 → 4 卡并发、同文件写冲突、红灯锁连环触发。修复即上述第一行规则（见 `references/dispatch-concurrency-race.md`）。
 
@@ -310,6 +344,8 @@ python3 scripts/push.py --project myapp --repo /home/tony/projects/myapp --msg "
 
 | 版本 | 日期 | 变更 |
 |------|------|------|
+| **1.9.2** | **2026-08-31** | **心跳决策顺序纠正 + 分层定则收口（张老师 23:51–23:56 定调）**：① **决策顺序反模式纠正**——原心跳是"看 pipeline 死没死，死了就拉起"，工作完结后每轮空转拉起；改为**先读数据再决策**：`read_status()` → `should_launch(st, running)` → 未完结才拉起。判据五分支：无状态记录→拉 / 已在运行→不拉 / `pending>0`→拉 / `stage!=idle` 且进程不在→拉续跑 / `pending==0` 且 idle→**不拉**（工作完结）。5 分支单测全过；② **分层定则入 SKILL**：pipeline=唯一工作流（总路径）、心跳=开关、monitor=独立异步监控（**不由 pipeline 调用**，反向依赖即环）、dispatch/sync_index/verify/push=工具（手）；依赖方向 `config.py → log.py` 单向；③ **status.json 新增 `pending` 字段**（心跳判完结的唯一依据），并修复自己引入的**双口径 bug**——最初用 `total-done-failed` 算，与 pipeline 的 `_count_pending_tasks()`（按 `pending|claimed` 状态）在 `in_progress` 时打架，已统一走同一函数；④ **如实更正 1.9.1 的错误结论**——1.9.1 曾按 `_stage_executing` 的 docstring 判定"重试未实现"，实际 `dispatch.py:774 _auto_verify_and_retry` 完整实现（`MAX_ATTEMPTS=3`，耗尽后 `_update_task_status(...,"failed")`）；pipeline 内 `max_retries`/`failed_tasks` 是死代码、其单独调 `verify.py` 与 dispatch 内部验证重叠，**待清理**（本轮未删，避免扩大改动面）。新增 `references/heartbeat-decision-architecture-20260831.md`（分层职责表 + should_launch 参考实现 + 全分支单测代码 + 6 条 pitfall）；skill-master `patterns.md` 追加 4 条共性 |
+| **1.9.1** | **2026-08-30** | **（记录更正，见 1.9.2④）** |
 | **1.7.6** | **2026-08-30** | **监控简报分段渲染修复（张老师 10:07 报空行分隔失效，10:17 拍板 E 方案）**：飞书 post 单 md 元素内的空行会被渲染器折叠——改为 **post 原生分段结构**（每段独立 md 元素 + 段间空行元素「　」）撑出真段落间距。`notify.py` 新增 `_build_markdown_post_segments()` + `send_digest(segments=)`；`monitor.py _send_digest` 产出五段列表传递（text 保留为纯文本降级口径）。测试：mock 签名加 **kw、五段式断言更新（任务卡片在③项目信息段）；新增段落结构校验（5段→9行元素4空行）。 |
 | **1.7.5** | **2026-08-30** | **监控报告飞书 markdown 渲染修复（张老师 09:29/09:41 两次报告"没有正确渲染"）**：`notify.py` `_send_text` 原发 `msg_type=text`（纯文本，`##`/`>` 原样显示不渲染）——**改发 `msg_type=post` + `md` 元素**（与 Hermes feishu adapter `_build_outbound_payload` 同构）。`_build_markdown_post()` 构造 post 富文本 content。发送策略：post 优先，失败回退 text 保底（不会因通道问题丢消息），**降级即打警告日志**（`post 被飞书拒绝…已降级纯文本，markdown 样式未渲染`）——沿用 P0-G 纪律"发送函数必打日志"，降级不再静默。**根因②（流程失误，非代码）**：09:33 改了 notify.py 但 09:26 启动的 daemon 仍在用旧代码，改完没重启导致渲染失败持续 7 分钟——**再次验证老纪律"修订代码后=重启生效，commit≠生效"**。**更正 1.7.4 错误结论**：1.7.4 changelog 曾写"飞书 DM text 渲染 H1/H2 与引用块"（依据 markdown-feishu 技能），实测证伪——**autodev 走飞书 Open API 时 text 不渲染 markdown，必须 post+md**。1.7.4 的模板内容是对的（09:43:55 渲染正确：标题/引用块/圆点/分组全部生效），错的只是 1.7.4 记录的通道判断。实测：09:42:52 新 daemon 启动后 09:43:55 起简报正常渲染，全日志降级警告计数=0（post 通道真实生效非降级）|
 | **1.7.4** | **2026-08-30** | **监控报告五段式 markdown 定稿（张老师 08:25–09:00 策划拍板）**：`monitor.py` `_send_digest` 重写为五段式——①标题 `## 【AutoDev】系统监控报告` ②元信息引用块（报告时间/报告人员）③项目信息（项目名称/任务卡片）④报告内容（**产线状态**首行纯圆点 🟢🟡🔴 → 开发工具 → 工作日志 → 代码产出）⑤工作提示引用块（原"异常处置"改名"工作提示"，容纳异常处置明细 + 巡夜巡检计数）。**报告人员动态提取**（张老师定则：不从 SOUL.md 读，零 token）：config.json 新增 `agent_name` 字段，`_agent_name()` 只读该字段；`init.py` 新增 `--agent-name` 钩子，各代理初始化时填自己的名字（韩梅梅/贾维斯各自 HERMES_HOME 互不干扰），缺失时兜底 `Hermes Agent`。**产线状态=安灯状态**：`_line_state()` 读 `projects/<proj>/andon.json` 的 `light` → 🟢🟡🔴。**巡夜提示**：守夜模式传 `idle_streak`，工作提示段输出「巡夜第 N 次：待办任务 X 张，连续 3 次无工作后监控自动退出」，达 `IDLE_EXIT_ROUNDS` 时改为"本轮巡检后监控将自动退出"；`IDLE_EXIT_ROUNDS` 从 daemon 局部变量提升为模块常量。格式依据 `markdown-feishu` 技能实证结论（飞书 DM text 渲染 H1/H2 与引用块，不支持代码块/H3+，故全文无反引号）。n/m 口径统一为「异常数/该组总数」并修正 docstring。五场景实测（守夜第1/3次、产线全绿、黄灯异常、红灯互锁）渲染正确；`IDLE_EXIT_ROUNDS` 未定义 bug 修复；引用块换行从字面 `\\n` 修为真换行。py_compile 通过 |

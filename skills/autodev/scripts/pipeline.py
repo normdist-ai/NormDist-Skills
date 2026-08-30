@@ -94,6 +94,10 @@ def _write_status(project: str, stage: str, **extra) -> None:
     """
     try:
         total, done, failed = _count_tasks(project)
+        # pending 口径必须与 _count_pending_tasks() 一致（pending/claimed），
+        # 不能用 total-done-failed——in_progress 任务会被误算成待办，
+        # 导致心跳"看活干完没有"的判断与 pipeline 自身判断冲突。
+        pending = _count_pending_tasks(project)
         task = _get_active_task_snapshot(project)
         payload = {
             "project": project,
@@ -101,6 +105,7 @@ def _write_status(project: str, stage: str, **extra) -> None:
             "total": total,
             "done": done,
             "failed": failed,
+            "pending": pending,
             "task": task,
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "pipeline_heartbeat": time.time(),

@@ -1341,13 +1341,21 @@ def daemon_running() -> bool:
 
 
 def _cmd_ensure(args: argparse.Namespace) -> int:
-    """ensure：daemon 在跑就 no-op，没跑就后台拉起（幂等，技能任何入口可调）。"""
-    project = args.project
+    """ensure：daemon 在跑就 no-op，没跑就后台拉起（幂等，技能任何入口可调）。
+
+    数据源唯一原则（2026-08-31 修复）：未显式指定 --project 时，不向 daemon
+    传 --project 参数——让 daemon 自己读 config.json 的 active_project。
+    旧实现把 None 拼成字符串 "None" 传过去，导致 daemon 2588 行的
+    `is None` 判断失效、永远用不上活跃项目。
+    """
     if daemon_running():
         print(f"daemon 已在跑 (pid={PID_FILE.read_text().strip()})")
         return 0
+    cmd = [sys.executable, str(Path(__file__).resolve()), "daemon"]
+    if args.project:
+        cmd += ["--project", args.project]
     p = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "daemon", "--project", project],
+        cmd,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True)
     print(f"daemon 已拉起 (pid={p.pid})")
