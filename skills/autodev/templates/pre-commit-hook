@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+# AutoDev PM 越位拦截钩子
+# 用法：在**项目仓库**（如 iq-test）的 .git/hooks/ 下安装本文件
+# 安装命令（在项目仓库根目录）：
+#   cp ~/.hermes/skills/normdist/autodev/templates/pre-commit-hook .git/hooks/pre-commit
+#   chmod +x .git/hooks/pre-commit
+
+POLICY_SCRIPT="$HOME/.hermes/skills/normdist/autodev/scripts/policy_check.py"
+
+if [ ! -f "$POLICY_SCRIPT" ]; then
+    echo "⚠️ policy_check.py 未找到，跳过检查"
+    exit 0
+fi
+
+# git 传入所有 staged 文件路径到 stdin
+git diff --cached --name-only | python3 "$POLICY_SCRIPT"
